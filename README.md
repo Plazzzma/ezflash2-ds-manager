@@ -1,0 +1,109 @@
+# ezflash2-ds-manager
+
+Manage an **EZ-Flash II** (tested on an EZ-Flash II **Power Star**, 512 Mbit) GBA
+flash cartridge **from a Nintendo DS** — no original EZ-Writer USB linker and no
+Windows XP-era EZ Client needed.
+
+Lost the writer that came with your EZ-Flash II? Put the cart in Slot-2 of a DS,
+run `ezf2tool.nds` from a Slot-1 flashcart, and you can:
+
+- **Write a game** from the SD card onto the cart (it shows up in the EZ-Flash's
+  own boot menu, with its name, ready to play)
+- **Delete a game** (later games are moved down to close the gap)
+- **Back up and restore saves** as standard `.sav` files (emulator-compatible)
+- **Fix save areas** so every game gets its own slice of the cart's save memory
+- **Back up the whole cart** (both 32 MB halves) to the SD card
+
+Everything was worked out by reverse-engineering the EZ-Flash II's boot menu
+("EZLoader") and testing on real hardware. Details are in
+[docs/HARDWARE.md](docs/HARDWARE.md).
+
+> **Use at your own risk.** This writes to your flash cart. Back up the whole cart
+> first (Tools → *Dump ROM lower/upper 32MB*) and keep the files on your PC.
+> This project is not affiliated with the EZ-Flash team.
+
+## What you need
+
+- An **original Nintendo DS or DS Lite**. The DSi and 3DS have no GBA slot.
+- A **Slot-1 DS flashcart** with an SD card, able to run current homebrew.
+  Many R4-style clone cards can't start homebrew built with current devkitPro
+  (they hang on "Loading..."); installing
+  [TWiLight Menu++](https://wiki.ds-homebrew.com/twilightmenu/installing-flashcard)
+  on the card fixes that.
+- An **EZ-Flash II** in Slot-2.
+
+## Quick start
+
+1. Download `ezf2tool.nds` from the
+   [Releases](../../releases) page (or build it, see below) and copy it to the
+   SD card.
+2. Put your `.gba` files in a folder called `ezf2` on the SD card.
+3. Insert the EZ-Flash II in Slot-2 and start `ezf2tool`.
+4. **First time:** run Tools → *Dump ROM lower 32MB* and *Dump ROM upper 32MB*,
+   then *Back up all saves*, and copy the `ezf2` folder to your PC.
+5. Use **Write a game** / **Delete a game**. Then start the DS in GBA mode and
+   pick the game from the EZ-Flash menu as usual.
+
+Files the tool creates (all in `ezf2/` on the SD card):
+
+| File | What it is |
+|---|---|
+| `log.txt` | Everything the tool printed, for troubleshooting |
+| `rom_lower.bin`, `rom_upper.bin` | Full cart backup (2 × 32 MB) |
+| `saves/<game>.sav` | Save backups (previous copy kept as `.old.sav`) |
+| `unit_*.bin`, `names_block.bin` | Automatic backups taken before erasing anything you keep |
+
+## Main menu
+
+| Item | What it does |
+|---|---|
+| Write a game | Pick a `.gba` from `ezf2/`, check that the cart has enough game **and** save space, write it after the last game, verify every 256 KB, add its menu name, link it into the EZ menu |
+| Delete a game | Backs up the game's save, moves later games down, updates the menu names, moves later saves down |
+| Cart contents | Games, their sizes and save sizes, free game space and free save space |
+| Back up all saves | Every game's save → `ezf2/saves/<menu name>.sav` |
+| Restore a save | Pick a game and a `.sav` file; the current save is backed up first, the result is verified |
+| Fix save areas | Repoints the save code of games patched by the EZ Client so no two games share save memory |
+| Tools... | Cart info, raw game list, repair game list, dumps, chip probe, write test, SRAM test, battery check, restore name block |
+
+## Supported games / save types
+
+| Save type | Status |
+|---|---|
+| No save | ✅ |
+| SRAM (32 KB) | ✅ native, no patch needed |
+| Flash 64 KB (`FLASH_V`, `FLASH512_V`) | ✅ the cart emulates the chip |
+| Flash 128 KB (`FLASH1M_V`, e.g. Pokémon) | ⚠️ games already patched by the EZ Client work (and *Fix save areas* corrects them); writing new ones is refused for now |
+| EEPROM | ❌ needs an EEPROM→SRAM patch, not implemented yet |
+
+The cart has 512 KB of battery-backed save SRAM. The tool refuses to write a game
+if there isn't enough free save memory left (four Pokémon games use all of it).
+
+## Building
+
+1. Install [devkitPro](https://github.com/devkitPro/installer/releases) with
+   **NDS Development** selected.
+2. Windows: run `.\build.ps1` (it builds in `%TEMP%` because `make` can't handle
+   spaces in paths, then copies `ezf2tool.nds` here).
+   Linux/macOS: run `make` with devkitPro's environment set up.
+
+`build.ps1` also produces `ezf2tool_ds.nds`, the same program marked as a plain
+DS ROM, for old flashcart menus that choke on DSi-enhanced files.
+
+### Self-checking test ROM
+
+`testrom/` contains a tiny GBA ROM (no save) with 2 MB of generated data. At boot
+it re-checks every word: **green screen = all data correct**, red = mismatch.
+Useful for testing writes without risking a real game. Build it with
+`testrom\build_testrom.ps1`.
+
+## Credits
+
+- [YoshKoz/ez-flash-ii-usb-flasher](https://github.com/YoshKoz/ez-flash-ii-usb-flasher):
+  the EZ-Flash CPLD unlock/lock sequence, captured from the original EZ Client.
+- [Dartz150/EZFlash3in1](https://github.com/Dartz150/EZFlash3in1): NDS homebrew
+  writer for the EZ-Flash 3in1, a useful reference.
+- [devkitPro](https://devkitpro.org/) (devkitARM, libnds, calico, libfat).
+
+## License
+
+[MIT](LICENSE)

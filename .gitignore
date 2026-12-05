@@ -1,0 +1,14 @@
+# Build output
+build/
+*.elf
+*.nds
+*.map
+*.lst
+testrom/code.bin
+
+# Never commit games, cart dumps, saves or logs:
+# they contain copyrighted games and the EZ-Flash firmware.
+*.gba
+*.bin
+*.sav
+log.txt
