@@ -80,8 +80,14 @@ no erase).
   at most `0x500` bytes parsed, matched to games by list order. The menu shows
   these, not the GBA header titles. A game without a record shows as a blank
   line.
-- **Passwords**: a config block tagged `52137896 52137897` (at `08007308`) holds a
-  pointer (word 5) to an 8-byte-per-game table (cart `0xA5C4` here). If a game's
+- **Config block** at `08007308`: (tag, pointer) pairs `52137896` → splash image,
+  `AD326745` → menu background, `AB3D4562` → password table; words 6–7 are the
+  image sizes. Without images the EZ Client stores tag + 1 as the pointer. A cart
+  written by a newer EZ Client (blue splash, clouds background) has the same
+  EZLoader code, with the images at `08010000` and the password table after them
+  (`08015BF0`).
+- **Passwords**: an 8-byte-per-game table (cart `0xA5C4` on a cart without
+  images). If a game's
   first byte is non-zero, the menu asks for a PASSWORD. The EZ Client writes
   zeros; blank flash (`FF`) therefore means "locked".
 
@@ -100,9 +106,26 @@ no erase).
   game's page from the running total. On the tested cart the EZ Client had
   written inconsistent values (two games shared a save area); *Fix save areas*
   rewrites them.
+  The full EZ Client patch for `FLASH1M_V103` (found by comparing a clean
+  Pokémon Emerald with the EZ Client's copy) changes 7 places: bank switch, ID
+  read (command writes become reads), ID check (forced to `1362`), chip and
+  sector erase (return 0), byte and sector program (bank switch, then plain
+  stores). Its byte-program routine ignores the sector inside the bank (a
+  `lsls` where a `lsrs` belongs), so single-byte writes land in the bank's
+  first sector; `source/flash1m.c` does the same patch with that fixed.
+- Games may run across the 32 MB boundary: the EZLoader launches by 32 KB page.
 - EEPROM games would need a full EEPROM→SRAM patch (not implemented).
 - A game's save is its `BA` pages starting at its page, which is exactly the
   standard `.sav` layout.
+
+## Clock (RTC)
+
+A Seiko S-3511 on the GPIO port, as on Pokémon carts, used the same way by the
+EZLoader's clock screen (ROM `08005768`-) and by games: `080000C4` data (bit 0
+SCK, bit 1 SIO, bit 2 CS), `080000C6` direction, `080000C8` = 1 to make the port
+readable. No CPLD setup is needed, and games launched from the menu reach it
+(Pokémon Emerald's clock works on a cart whose clock ticks). Tools → *Clock check*
+reads it without changing anything.
 
 ## EZLoader internals (for reference)
 

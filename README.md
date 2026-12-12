@@ -63,7 +63,7 @@ Files the tool creates (all in `ezf2/` on the SD card):
 | Back up all saves | Every game's save → `ezf2/saves/<menu name>.sav` |
 | Restore a save | Pick a game and a `.sav` file; the current save is backed up first, the result is verified |
 | Fix save areas | Repoints the save code of games patched by the EZ Client so no two games share save memory |
-| Tools... | Cart info, raw game list, repair game list, dumps, chip probe, write test, SRAM test, battery check, restore name block |
+| Tools... | Cart info, raw game list, repair game list, dumps, chip probe, write test, SRAM test, battery check, restore name block, clock check (reads the cart's clock chip and checks that it ticks) |
 
 ## Supported games / save types
 
@@ -72,7 +72,7 @@ Files the tool creates (all in `ezf2/` on the SD card):
 | No save | ✅ |
 | SRAM (32 KB) | ✅ native, no patch needed |
 | Flash 64 KB (`FLASH_V`, `FLASH512_V`) | ✅ the cart emulates the chip |
-| Flash 128 KB (`FLASH1M_V`, e.g. Pokémon) | ⚠️ games already patched by the EZ Client work (and *Fix save areas* corrects them); writing new ones is refused for now |
+| Flash 128 KB (`FLASH1M_V103`, e.g. Pokémon) | ⚠️ patched while writing, like the EZ Client does (checked on Pokémon Emerald; other games with a different version of the save code are refused). Games the EZ Client wrote also work, and *Fix save areas* corrects them |
 | EEPROM | ❌ needs an EEPROM→SRAM patch, not implemented yet |
 
 The cart has 512 KB of battery-backed save SRAM. The tool refuses to write a game

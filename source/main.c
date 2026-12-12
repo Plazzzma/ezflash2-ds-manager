@@ -16,6 +16,8 @@
 #include <dirent.h>
 #include <strings.h>
 
+#include "flash1m.h"
+
 /* ---- Slot-2 (GBA cart) access --------------------------------------- */
 
 #define ROM16(a)    (*(vu16 *)(0x08000000u + (u32)(a)))   /* a = byte offset */
@@ -119,6 +121,21 @@ static bool confirm(const char *what)
         if (k & KEY_A) return true;
         if (k & KEY_B) return false;
     }
+}
+
+/* confirm() for anything that erases or programs the cart's flash: losing
+ * power in the middle can damage what's being rewritten, so warn when the
+ * DS battery is low and the charger isn't plugged in. (DS and DS Lite only
+ * report "low" or "high".) */
+static bool confirmWrite(const char *what)
+{
+    unsigned b = pmGetBatteryState();
+    if (!(b & PM_BATT_CHARGING) && PM_BATT_LEVEL(b) <= 3) {
+        printf("\n\x1b[31mDS BATTERY LOW.\x1b[39m Plug in the\ncharger first: losing power\n"
+               "while writing can damage the\ncart's contents.\n");
+        if (!confirm("Write anyway?")) return false;
+    }
+    return confirm(what);
 }
 
 /* ---- EZ-Flash CPLD register access ------------------------------------
@@ -434,7 +451,7 @@ static void actionTestWrite(void)
            "in Sapphire), writes a 64KB\npattern, checks it, then\n"
            "erases the unit again.\n\n"
            "Power-cycle the DS before\nrunning this.\n");
-    if (!confirm("Run the write test?")) return;
+    if (!confirmWrite("Run the write test?")) return;
 
     consoleClear();
     out("\n=== Flash write test v2 ===\n");
@@ -598,6 +615,33 @@ static const char *findSaveType(FILE *f)
     }
 }
 
+#define WRITE_JOURNAL OUTDIR "/writing.txt"
+
+/* Find a FLASH1M game's save code in the file and build the patches that
+ * point it at save page `page` (see flash1m.c). Returns 0 if not possible. */
+static int buildFlash1mPatches(FILE *f, u8 page, F1mPatch *p)
+{
+    u8 *buf = (u8 *)g_unit;
+    out("Looking for its save code...\n");
+    for (u32 pos = 0;; pos += sizeof g_unit - F1M_ANCHOR_LEN) {
+        fseek(f, pos, SEEK_SET);
+        size_t got = fread(buf, 1, sizeof g_unit, f);
+        long a = got >= F1M_ANCHOR_LEN ? f1mFindAnchor(buf, got) : -1;
+        if (a >= 0) {
+            u32 A = pos + (u32)a;
+            fseek(f, A, SEEK_SET);
+            const char *err = "file too short";
+            int n = fread(buf, 1, F1M_SPAN, f) == F1M_SPAN ? f1mBuild(buf, A, page, p, &err) : 0;
+            if (n) out(" patched @%06lX, save page %02X\n", (unsigned long)A, page);
+            else out("Unknown FLASH1M save code\n (%s differs);\nnot supported.\n", err);
+            return n;
+        }
+        if (got < sizeof g_unit) break;
+    }
+    out("FLASH1M save code not found;\nnot supported.\n");
+    return 0;
+}
+
 /* Find the last chain entry. Returns false if the chain looks broken. */
 static bool findChainEnd(u32 *lastOff, u32 *freeOff)
 {
@@ -714,25 +758,44 @@ static bool appendName(const char *name)
     rec[1] = (u8)len;
     memcpy(rec + 2, name, len);
     out("Adding name '%.*s'\n", (int)len, name);
+
+    /* Junk after the table (e.g. a name write cut off by power loss) can't
+     * be programmed over: rewrite the whole table instead, which clears it. */
+    bool blank = true;
+    for (u32 o = end; o < end + 2 + len; o++) if (romByte(o) != 0xFF) blank = false;
+    if (!blank) {
+        out("Junk after the name table:\n");
+        for (u32 o = end; o < end + 8; o++) out(" %02X", romByte(o));
+        out("\n");
+        static char nm[64][EZ_NAME_MAX + 1];
+        int n = loadNames(nm, 63);
+        snprintf(nm[n], sizeof nm[n], "%.*s", (int)len, name);
+        return writeNameTable(nm, n + 1);
+    }
     return programErasedBytes(end, rec, 2 + len);
 }
 
 /* ---- Per-game password table --------------------------------------------
- * EZLoader 0x08000218 loads its password-table pointer from word 5 of a
- * config block tagged 0x52137896, 0x52137897 (at 0x08007308 on this cart;
- * table at 0x0800A5C4). 8 bytes per game; the menu asks for a PASSWORD if
- * the first byte is non-zero (0x08001B84). The EZ Client writes zeros for
- * games without a password; blank flash (0xFF) therefore means "locked".
+ * EZLoader 0x08000218 reads a config block at 0x08007308 made of
+ * (tag, pointer) pairs: 0x52137896 -> splash image, 0xAD326745 -> menu
+ * background, 0xAB3D4562 -> password table (words 6-7: image sizes).
+ * Without images the EZ Client leaves tag+1 as the pointer (cart #1: table
+ * at 0x0800A5C4); with images (cart #2) they sit at 0x08010000 and the
+ * table follows them (0x08015BF0). 8 bytes per game; the menu asks for a
+ * PASSWORD if the first byte is non-zero (0x08001B84). The EZ Client writes
+ * zeros for games without a password; blank flash (0xFF) means "locked".
  */
+#define LOADER_SIZE 0x40000u
+
+static u32 romWord(u32 o) { return ROM16(o) | ((u32)ROM16(o + 2) << 16); }
+
 static u32 findPasswordTable(void)
 {
     for (u32 o = 0; o + 24 <= 0x10000; o += 4) {
-        u32 w0 = ROM16(o) | ((u32)ROM16(o + 2) << 16);
-        if (w0 != 0x52137896) continue;
-        u32 w1 = ROM16(o + 4) | ((u32)ROM16(o + 6) << 16);
-        if (w1 != 0x52137897) continue;
-        u32 p = ROM16(o + 20) | ((u32)ROM16(o + 22) << 16);
-        if (p >= 0x08000000 && p < 0x08010000) return p - 0x08000000;
+        if (romWord(o) != 0x52137896 || romWord(o + 8) != 0xAD326745 ||
+            romWord(o + 16) != 0xAB3D4562) continue;
+        u32 p = romWord(o + 20);
+        if (p >= 0x08000100 && p < 0x08000000 + LOADER_SIZE) return p - 0x08000000;
     }
     return 0;
 }
@@ -802,7 +865,7 @@ static void actionRepairNames(void)
            "Adds menu names for games that\nhave none (uses header title)\n"
            "and clears blank password\nslots. Only fills blank bytes\n"
            "in the EZLoader tables.\n");
-    if (!confirm("Run the repair?")) return;
+    if (!confirmWrite("Run the repair?")) return;
     consoleClear();
     out("\n=== Repair game list ===\n");
     ezSetRomPage(PAGE_LOWER);
@@ -864,9 +927,11 @@ static void actionAddGame(void)
         ba = 8;                        /* 32KB SRAM: native */
     } else if (strcmp(save, "FLASH_V") == 0 || strcmp(save, "FLASH512_V") == 0) {
         ba = 16;                       /* 64KB flash: cart emulates it */
+    } else if (strcmp(save, "FLASH1M_V") == 0) {
+        ba = 32;                       /* 128KB flash: patched, see flash1m.c */
     } else {
         out("Save type %s needs a\npatch that isn't built yet.\n"
-            "(128KB flash and EEPROM games\nare not supported yet.)\n", save);
+            "(EEPROM games are not\nsupported yet.)\n", save);
         fclose(f); waitKey(); return;
     }
     if (save) out(" %s: %d KB save\n", save, ba * 4);
@@ -876,6 +941,12 @@ static void actionAddGame(void)
             "Delete a game that saves\nfirst.\n",
             (unsigned long)(128 - (usedPages > 128 ? 128 : usedPages)) * 4, ba * 4);
         fclose(f); waitKey(); return;
+    }
+    static F1mPatch f1m[F1M_MAX];
+    int nf1m = 0;
+    if (ba == 32) {
+        nf1m = buildFlash1mPatches(f, (u8)usedPages, f1m);
+        if (!nf1m) { fclose(f); waitKey(); return; }
     }
 
     u32 lastOff, start;
@@ -889,12 +960,7 @@ static void actionAddGame(void)
         out("Doesn't fit: %lu KB free.\n", (unsigned long)((CART_SIZE - start) >> 10));
         fclose(f); waitKey(); return;
     }
-    bool upper = start >= ROM_WINDOW;
-    if ((start < ROM_WINDOW) != (end <= ROM_WINDOW)) {
-        out("Crosses the 32MB boundary;\nnot supported yet.\n");
-        fclose(f); waitKey(); return;
-    }
-    if (!confirm("Write this game to the cart?")) { fclose(f); return; }
+    if (!confirmWrite("Write this game to the cart?")) { fclose(f); return; }
 
     /* Entry header as the EZ Client writes it. */
     hdr[0xB5] = 0xC0;
@@ -911,51 +977,98 @@ static void actionAddGame(void)
 
     consoleClear();
     out("\n=== Writing %s ===\n", title);
-    ezSetRomPage(upper ? PAGE_UPPER : PAGE_LOWER);
-    ezWriteEnable(true);
 
-    u32 ws = start & (ROM_WINDOW - 1);          /* window offsets */
-    u32 we = ws + units * 0x8000;
+    /* Cart offsets. Erase units are 256KB-aligned, so each lies wholly in
+     * one 32MB half; a game may run across the boundary (the EZLoader
+     * launches by 32KB page, and the EZ Client writes games that way). */
     u8 *ub = (u8 *)g_unit;
     bool ok = true;
 
-    for (u32 unit = ws & ~(ERASE_UNIT - 1); unit < we && ok; unit += ERASE_UNIT) {
-        /* Start from what's in flash (keeps Sapphire's tail in unit 1). */
+    /* A journal file marks a write in progress until the game is linked
+     * in. If one for this same spot is left over (power lost mid-write), the
+     * flash unit shared with the previous game may have been half-erased:
+     * its SD backup from that attempt is then the good copy, and must not be
+     * overwritten by whatever is in flash now. Everything after the previous
+     * game is simply written again (it was never linked into the list). */
+    bool resume = false;
+    FILE *jf = fopen(WRITE_JOURNAL, "r");
+    if (jf) {
+        unsigned long js = 0;
+        resume = fscanf(jf, "start=%lx", &js) == 1 && js == start;
+        fclose(jf);
+        out(resume ? "Earlier write here was\ninterrupted; redoing it.\n"
+                   : "(old interrupted-write note\n for another spot ignored)\n");
+    }
+    char jtext[32];
+    int jlen = snprintf(jtext, sizeof jtext, "start=%07lX\n", (unsigned long)start);
+
+    for (u32 cu = start & ~(ERASE_UNIT - 1); cu < end && ok; cu += ERASE_UNIT) {
+        ezSetRomPage(cu >= ROM_WINDOW ? PAGE_UPPER : PAGE_LOWER);
+        ezWriteEnable(true);
+        u32 unit = cu & (ROM_WINDOW - 1);       /* window offset */
+
+        /* Start from what's in flash (keeps the previous game's tail). */
         for (u32 i = 0; i < ERASE_UNIT / 2; i++) g_unit[i] = ROM16(unit + i * 2);
 
         /* A unit shared with the previous game: save its original content
          * to SD before erasing, so a failure can't lose that game's tail. */
-        if (unit < ws) {
+        if (cu < start) {
             char bpath[64];
-            snprintf(bpath, sizeof bpath, OUTDIR "/unit_%07lX.bin",
-                     (unsigned long)((upper ? ROM_WINDOW : 0) + unit));
-            if (!writeFile(bpath, g_unit, ERASE_UNIT)) {
+            snprintf(bpath, sizeof bpath, OUTDIR "/unit_%07lX.bin", (unsigned long)cu);
+            if (resume) {
+                static u16 bk[ERASE_UNIT / 2];
+                FILE *bf = fopen(bpath, "rb");
+                bool got = bf && fread(bk, 1, ERASE_UNIT, bf) == ERASE_UNIT;
+                if (bf) fclose(bf);
+                if (!got) {
+                    out("Can't read %s;\nnothing erased.\n", bpath);
+                    ok = false;
+                    break;
+                }
+                u32 bad = 0;
+                for (u32 i = 0; i < (start - cu) / 2; i++)
+                    if (g_unit[i] != bk[i]) { bad++; g_unit[i] = bk[i]; }
+                out("Previous game's tail: %s\n", bad ? "damaged,\n restoring it from SD" : "intact");
+            } else if (!writeFile(bpath, g_unit, ERASE_UNIT)) {
                 out("Couldn't save unit backup;\nnothing erased.\n");
                 ok = false;
                 break;
             }
         }
+        if (cu == (start & ~(ERASE_UNIT - 1)) && !writeFile(WRITE_JOURNAL, jtext, jlen)) {
+            out("Couldn't write " WRITE_JOURNAL ";\nnothing erased.\n");
+            ok = false;
+            break;
+        }
 
-        u32 from = unit < ws ? ws : unit;                 /* new data range */
-        u32 to   = unit + ERASE_UNIT;
-        memset(ub + (from - unit), 0xFF, to - from);      /* clear leftovers */
-        u32 fileOff = from - ws;
+        u32 from = cu < start ? start : cu;               /* new data range */
+        u32 to   = cu + ERASE_UNIT;
+        memset(ub + (from - cu), 0xFF, to - from);        /* clear leftovers */
+        u32 fileOff = from - start;
         if (fileOff < fsize) {
             u32 n = to - from;
             if (n > fsize - fileOff) n = fsize - fileOff;
             fseek(f, fileOff, SEEK_SET);
-            if (fread(ub + (from - unit), 1, n, f) != n) {
+            if (fread(ub + (from - cu), 1, n, f) != n) {
                 out("SD read error.\n"); ok = false; break;
             }
+            f1mApply(f1m, nf1m, ub + (from - cu), fileOff, n);
         }
-        if (ws >= unit && ws < unit + ERASE_UNIT)
-            memcpy(ub + (ws - unit), hdr, 0xC0);
+        if (start >= cu && start < cu + ERASE_UNIT)
+            memcpy(ub + (start - cu), hdr, 0xC0);
 
-        printf("\x1b[20;0H unit %07lX: erase   ",
-               (unsigned long)((upper ? ROM_WINDOW : 0) + unit));
+        /* Already right (a retry after a late failure): leave it alone. */
+        bool same = true;
+        for (u32 i = 0; i < ERASE_UNIT / 2 && same; i++)
+            if (ROM16(unit + i * 2) != g_unit[i]) same = false;
+        if (same) {
+            printf("\x1b[20;0H unit %07lX: already OK", (unsigned long)cu);
+            continue;
+        }
+
+        printf("\x1b[20;0H unit %07lX: erase   ", (unsigned long)cu);
         if (!flashEraseUnit(unit)) { ok = false; break; }
-        printf("\x1b[20;0H unit %07lX: program ",
-               (unsigned long)((upper ? ROM_WINDOW : 0) + unit));
+        printf("\x1b[20;0H unit %07lX: program ", (unsigned long)cu);
         for (u32 i = 0; i < ERASE_UNIT / 2; i++) {
             if (g_unit[i] == 0xFFFF) continue;      /* erased already */
             u32 a = unit + i * 2;
@@ -965,13 +1078,11 @@ static void actionAddGame(void)
         }
         for (u32 g = 0; g < ERASE_UNIT; g += 4 * STRIPE) flashReadArrayAll(unit + g);
         if (!ok) break;
-        printf("\x1b[20;0H unit %07lX: verify  ",
-               (unsigned long)((upper ? ROM_WINDOW : 0) + unit));
+        printf("\x1b[20;0H unit %07lX: verify  ", (unsigned long)cu);
         for (u32 i = 0; i < ERASE_UNIT / 2; i++) {
             if (ROM16(unit + i * 2) != g_unit[i]) {
                 out("\nVERIFY FAILED @cart %07lX\n got %04X want %04X\n",
-                    (unsigned long)((upper ? ROM_WINDOW : 0) + unit + i * 2),
-                    ROM16(unit + i * 2), g_unit[i]);
+                    (unsigned long)(cu + i * 2), ROM16(unit + i * 2), g_unit[i]);
                 ok = false;
                 break;
             }
@@ -987,6 +1098,9 @@ static void actionAddGame(void)
         snprintf(nm, sizeof nm, "%s", names[pick]);
         char *dot = strrchr(nm, '.');
         if (dot) *dot = 0;
+        /* "Game (USA, Europe) [!]" -> "Game" */
+        for (char *t = nm; *t; t++)
+            if (t > nm && t[-1] == ' ' && (*t == '(' || *t == '[')) { t[-1] = 0; break; }
         for (int i = 0; nm[i]; i++) if (nm[i] < 0x20 || nm[i] > 0x7E) nm[i] = '?';
         ezSetRomPage(PAGE_LOWER);
         if (!repairNames() || !appendName(nm)) {
@@ -1023,6 +1137,7 @@ static void actionAddGame(void)
 
     ezWriteEnable(false);
     ezSetRomPage(PAGE_LOWER);
+    if (ok) remove(WRITE_JOURNAL);
     if (ok && ba) {
         out("Clearing its save area\n (pages %02lX-%02lX)\n",
             (unsigned long)usedPages, (unsigned long)(usedPages + ba - 1));
@@ -1398,7 +1513,7 @@ static void actionRestoreNameBlock(void)
            "Writes " BLOCK_BACKUP "\nback to the cart (the block\n"
            "holding the menu name table).\nUse only if a name-table\n"
            "rewrite failed.\n");
-    if (!confirm("Restore it?")) return;
+    if (!confirmWrite("Restore it?")) return;
     consoleClear();
     out("\n=== Restore name block ===\n");
     FILE *f = fopen(BLOCK_BACKUP, "rb");
@@ -1491,7 +1606,7 @@ static void actionFixSaves(void)
            "Points each EZ-patched game's\nsave code at its own area of\n"
            "save memory (as the menu\nexpects). Rewrites the parts\n"
            "of those games that change.\n");
-    if (!confirm("Run it?")) return;
+    if (!confirmWrite("Run it?")) return;
     consoleClear();
     out("\n=== Fix save areas ===\n");
     ezWriteEnable(true);
@@ -1756,7 +1871,7 @@ static void actionDeleteGame(void)
     if (moveBytes)
         out("Later games move down:\n %lu MB to rewrite. This can\n take several minutes. Keep\n the DS charged!\n",
             (unsigned long)((moveBytes + 0xFFFFF) >> 20));
-    if (!confirm("Delete it?")) return;
+    if (!confirmWrite("Delete it?")) return;
 
     if (del.ba) {
         SaveSlot s;
@@ -2097,6 +2212,148 @@ static void actionCartSummary(void)
     waitKey();
 }
 
+/* ---- Cart clock (RTC) check ---------------------------------------------
+ * A Seiko S-3511 on the cart's GPIO port, as on Pokemon carts; the
+ * EZLoader's clock screen uses it the same way (ROM 08005768-): 080000C4 =
+ * data (bit 0 SCK, bit 1 SIO, bit 2 CS), 080000C6 = direction (1 = output),
+ * 080000C8 = 1 makes the port readable. A command goes out MSB first
+ * (0110 ccc r); data comes back LSB first. Only the "read status" and "read
+ * date/time" commands are sent: nothing on the chip is changed.
+ */
+#define GPIO_DATA ROM16(0xC4)
+#define GPIO_DIR  ROM16(0xC6)
+#define GPIO_CTRL ROM16(0xC8)
+#define RTC_RD_STATUS   0x63
+#define RTC_RD_DATETIME 0x65
+
+static void rtcPut(u16 v)
+{
+    for (int i = 0; i < 4; i++) GPIO_DATA = v;   /* repeated: hold time */
+}
+
+static void rtcRead(u8 cmd, u8 *buf, int n)
+{
+    GPIO_DATA = 1;
+    GPIO_DATA = 1 | 4;                         /* CS high */
+    GPIO_DIR = 7;
+    for (int i = 7; i >= 0; i--) {
+        u16 b = ((cmd >> i) & 1) << 1;
+        rtcPut(b | 4);
+        rtcPut(b | 4 | 1);                     /* clocked in on SCK rising */
+    }
+    GPIO_DIR = 5;                              /* SIO now input */
+    for (int k = 0; k < n; k++) {
+        u8 v = 0;
+        for (int i = 0; i < 8; i++) {
+            rtcPut(4);
+            rtcPut(4 | 1);
+            v |= ((GPIO_DATA >> 1) & 1) << i;
+        }
+        buf[k] = v;
+    }
+    GPIO_DATA = 1;                             /* CS low */
+    GPIO_DATA = 1;
+}
+
+static int bcd(u8 v)
+{
+    return ((v >> 4) > 9 || (v & 15) > 9) ? -1 : (v >> 4) * 10 + (v & 15);
+}
+
+/* t: year, month, day, weekday, hour, minute, second (BCD) */
+static void rtcFormat(char *s, size_t n, const u8 *t)
+{
+    snprintf(s, n, "20%02X-%02X-%02X %02X:%02X:%02X",
+             t[0], t[1], t[2], t[4] & 0x7F, t[5], t[6] & 0x7F);
+}
+
+static void actionClockCheck(void)
+{
+    consoleClear();
+    printf("\n=== Cart clock check ===\n"
+           "Reads the cart's clock chip\n(read only) for 6 seconds and\n"
+           "checks that it ticks, plus\nthe things Pokemon games\n"
+           "check at start-up.\n");
+    if (!confirm("Run it?")) return;
+    consoleClear();
+    out("\n=== Cart clock check ===\n");
+    ezSetRomPage(PAGE_LOWER);
+    GPIO_CTRL = 1;
+
+    u8 st, t[7];
+    rtcRead(RTC_RD_STATUS, &st, 1);
+    rtcRead(RTC_RD_DATETIME, t, 7);
+    char s[32];
+    rtcFormat(s, sizeof s, t);
+    out("Status %02X  raw %02X %02X %02X %02X %02X %02X %02X\n",
+        st, t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
+
+    bool allFFs = st == 0xFF, allZero = st == 0;
+    for (int i = 0; i < 7; i++) {
+        if (t[i] != 0xFF) allFFs = false;
+        if (t[i] != 0x00) allZero = false;
+    }
+    if (allFFs || allZero) {
+        out("\nNo answer from a clock chip\n(all %s).\n", allFFs ? "FF" : "00");
+        GPIO_CTRL = 0;
+        waitKey();
+        return;
+    }
+    out("Time: %s\n", s);
+
+    /* Pokemon Ruby/Sapphire/Emerald's start-up checks (pokeemerald
+     * RtcCheckInfo); any of them -> "internal battery has run dry". */
+    static const u8 mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int y = bcd(t[0]), mo = bcd(t[1]), d = bcd(t[2]);
+    int h = bcd(t[4] & 0x7F), mi = bcd(t[5]), se = bcd(t[6] & 0x7F);
+    int errs = 0;
+    out("Game checks:\n");
+    if (st & 0x80)  { out(" power-loss flag SET\n"); errs++; }
+    if (!(st & 0x40)) { out(" 12-hour mode (games reset it)\n"); errs++; }
+    if (y < 0)      { out(" year invalid\n"); errs++; }
+    if (mo < 1 || mo > 12) { out(" month invalid\n"); errs++; }
+    else {
+        int dm = mdays[mo - 1] + (mo == 2 && y >= 0 && y % 4 == 0);
+        if (d < 0 || d > dm) { out(" day invalid\n"); errs++; }
+    }
+    if (h < 0 || h > 24)  { out(" hour invalid\n"); errs++; }
+    if (mi < 0 || mi > 60) { out(" minute invalid\n"); errs++; }
+    if (se < 0 || se > 60) { out(" second invalid\n"); errs++; }
+    if (t[6] & 0x80) out(" test-mode bit set (games\n reset the chip)\n");
+    out(errs ? " -> games will say the\n    battery has run dry\n" : " all OK\n");
+
+    /* Watch it for 6 seconds. */
+    out("Watching for 6 s...\n");
+    u8 lastSec = t[6];
+    int changes = 0;
+    for (int f = 1; f <= 360; f++) {
+        swiWaitForVBlank();
+        if (f % 15) continue;
+        u8 n[7];
+        rtcRead(RTC_RD_DATETIME, n, 7);
+        if (n[6] != lastSec) { changes++; lastSec = n[6]; }
+        rtcFormat(s, sizeof s, n);
+        printf("\x1b[22;0H %s  (%d)  ", s, changes);
+    }
+    printf("\n");
+    rtcFormat(s, sizeof s, t);
+    out("\n%s -> ", s);
+    u8 e[7];
+    rtcRead(RTC_RD_DATETIME, e, 7);
+    rtcFormat(s, sizeof s, e);
+    out("%s\n", s);
+    GPIO_CTRL = 0;
+
+    if (changes >= 5 && changes <= 7)
+        out("TICKING: %d second changes in\n6 s. The clock runs.\n", changes);
+    else if (changes == 0)
+        out("FROZEN: no change in 6 s.\nThe chip answers but its\n"
+            "32.768 kHz crystal isn't\nrunning.\n");
+    else
+        out("IRREGULAR: %d second changes\nin 6 s (expected 6).\n", changes);
+    waitKey();
+}
+
 static void toolsMenu(void)
 {
     static const char *const items[] = {
@@ -2111,6 +2368,7 @@ static void toolsMenu(void)
         "SRAM layout test",
         "Battery check",
         "Restore name block from SD",
+        "Clock check",
     };
     int sel = 0;
     for (;;) {
@@ -2128,6 +2386,7 @@ static void toolsMenu(void)
         case 8: actionSramProbe(); break;
         case 9: actionBatteryCheck(); break;
         case 10: actionRestoreNameBlock(); break;
+        case 11: actionClockCheck(); break;
         }
     }
 }
