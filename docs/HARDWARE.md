@@ -114,7 +114,11 @@ no erase).
   `lsls` where a `lsrs` belongs), so single-byte writes land in the bank's
   first sector; `source/flash1m.c` does the same patch with that fixed.
 - Games may run across the 32 MB boundary: the EZLoader launches by 32 KB page.
-- EEPROM games would need a full EEPROM→SRAM patch (not implemented).
+- EEPROM games are patched by the EZ Client too (seen in two `EEPROM_V124`
+  games it wrote): `ReadEepromDword` and `ProgramEepromDword(Ex)` become byte
+  copies from/to SRAM `0E000000 + block × 8`, most significant byte first, and
+  the game gets `BA = 2` (8 KB). `VerifyEepromDword` calls `ReadEepromDword`, so
+  it is covered. `source/eeprom.c` does the same.
 - A game's save is its `BA` pages starting at its page, which is exactly the
   standard `.sav` layout.
 

@@ -17,6 +17,7 @@
 #include <strings.h>
 
 #include "flash1m.h"
+#include "eeprom.h"
 
 /* ---- Slot-2 (GBA cart) access --------------------------------------- */
 
@@ -589,9 +590,11 @@ static int pickFileT(const char *title, char names[][64], int n)
     }
 }
 
-/* Scan the whole file for the Nintendo save-library ID strings. */
-static const char *findSaveType(FILE *f)
+/* Scan the whole file for the Nintendo save-library ID strings. *ver gets
+ * the three digits after it (e.g. 124 for "EEPROM_V124"), or 0. */
+static const char *findSaveType(FILE *f, int *ver)
 {
+    *ver = 0;
     static const char *ids[] = { "EEPROM_V", "SRAM_F_V", "SRAM_V",
                                  "FLASH1M_V", "FLASH512_V", "FLASH_V" };
     u8 *buf = (u8 *)g_unit;
@@ -606,7 +609,13 @@ static const char *findSaveType(FILE *f)
             if (c != 'E' && c != 'S' && c != 'F') continue;
             for (unsigned t = 0; t < sizeof ids / sizeof ids[0]; t++) {
                 size_t L = strlen(ids[t]);
-                if (i + L <= len && memcmp(buf + i, ids[t], L) == 0) return ids[t];
+                if (i + L <= len && memcmp(buf + i, ids[t], L) == 0) {
+                    const u8 *d = buf + i + L;
+                    if (i + L + 3 <= len && d[0] >= '0' && d[0] <= '9' &&
+                        d[1] >= '0' && d[1] <= '9' && d[2] >= '0' && d[2] <= '9')
+                        *ver = (d[0] - '0') * 100 + (d[1] - '0') * 10 + (d[2] - '0');
+                    return ids[t];
+                }
             }
         }
         if (got == 0) return NULL;
@@ -616,6 +625,32 @@ static const char *findSaveType(FILE *f)
 }
 
 #define WRITE_JOURNAL OUTDIR "/writing.txt"
+
+/* Find an EEPROM game's save routines and build the patches that move its
+ * save to SRAM (see eeprom.c). Returns 0 if not possible. */
+static int buildEepromPatches(FILE *f, int ver, F1mPatch *p, int max)
+{
+    static EepScan sc;
+    u8 *buf = (u8 *)g_unit;
+    eepInit(&sc, ver);
+    out("Looking for its save code...\n");
+    for (u32 pos = 0;; pos += sizeof g_unit - EEP_OVERLAP) {
+        fseek(f, pos, SEEK_SET);
+        size_t got = fread(buf, 1, sizeof g_unit, f);
+        bool last = got < sizeof g_unit;
+        eepScanChunk(&sc, buf, (u32)got, pos, last);
+        if (last) break;
+    }
+    const char *err = "?";
+    int n = eepBuild(&sc, p, max, &err);
+    if (n) {
+        for (int i = 0; i < sc.nrd; i++)
+            out(" patched @%06lX/%06lX\n", (unsigned long)sc.rd[i], (unsigned long)sc.wr[i]);
+    } else {
+        out("Unknown EEPROM_V%d save code\n (%s);\nnot supported.\n", ver, err);
+    }
+    return n;
+}
 
 /* Find a FLASH1M game's save code in the file and build the patches that
  * point it at save page `page` (see flash1m.c). Returns 0 if not possible. */
@@ -919,7 +954,8 @@ static void actionAddGame(void)
     out("Title '%s', %lu KB\n", title, (unsigned long)(fsize >> 10));
 
     out("Checking save type...\n");
-    const char *save = findSaveType(f);
+    int saveVer;
+    const char *save = findSaveType(f, &saveVer);
     u8 ba = 0;                         /* save size in 4KB SRAM pages */
     if (!save) {
         out(" no save\n");
@@ -929,12 +965,13 @@ static void actionAddGame(void)
         ba = 16;                       /* 64KB flash: cart emulates it */
     } else if (strcmp(save, "FLASH1M_V") == 0) {
         ba = 32;                       /* 128KB flash: patched, see flash1m.c */
+    } else if (strcmp(save, "EEPROM_V") == 0) {
+        ba = EEP_PAGES;                /* EEPROM: patched, see eeprom.c */
     } else {
-        out("Save type %s needs a\npatch that isn't built yet.\n"
-            "(EEPROM games are not\nsupported yet.)\n", save);
+        out("Save type %s%d needs a\npatch that isn't built yet.\n", save, saveVer);
         fclose(f); waitKey(); return;
     }
-    if (save) out(" %s: %d KB save\n", save, ba * 4);
+    if (save) out(" %s%d: %d KB save\n", save, saveVer, ba * 4);
     u32 usedPages = saveUsedPages();
     if (usedPages + ba > 128) {
         out("Not enough SAVE memory:\n %lu KB free, game needs %d KB.\n"
@@ -942,10 +979,13 @@ static void actionAddGame(void)
             (unsigned long)(128 - (usedPages > 128 ? 128 : usedPages)) * 4, ba * 4);
         fclose(f); waitKey(); return;
     }
-    static F1mPatch f1m[F1M_MAX];
+    static F1mPatch f1m[2 * EEP_MAX + EEP_MAX];   /* >= F1M_MAX */
     int nf1m = 0;
     if (ba == 32) {
         nf1m = buildFlash1mPatches(f, (u8)usedPages, f1m);
+        if (!nf1m) { fclose(f); waitKey(); return; }
+    } else if (save && strcmp(save, "EEPROM_V") == 0) {
+        nf1m = buildEepromPatches(f, saveVer, f1m, sizeof f1m / sizeof f1m[0]);
         if (!nf1m) { fclose(f); waitKey(); return; }
     }
 
@@ -1762,12 +1802,16 @@ static void actionRestoreSave(void)
     fseek(f, 0, SEEK_END);
     u32 fsize = (u32)ftell(f);
     u32 need = (u32)s->ba * 0x1000;
-    if (fsize < need || fsize > need + 64) {
+    /* A 4 Kbit EEPROM game's emulator save is 512 bytes: the rest of the
+     * 8KB area is unused (filled with FF). */
+    u32 take = (s->ba == EEP_PAGES && fsize == 512) ? 512 : need;
+    if (take == need && (fsize < need || fsize > need + 64)) {
         out("Size mismatch: file %lu bytes,\n game's save is %lu bytes.\n",
             (unsigned long)fsize, (unsigned long)need);
         fclose(f); waitKey(); return;
     }
-    if (fsize != need) out("(ignoring %lu extra bytes at\n the end, e.g. emulator clock)\n",
+    if (take < need) out("(512-byte EEPROM save; rest\n of the 8KB area set to FF)\n");
+    else if (fsize != need) out("(ignoring %lu extra bytes at\n the end, e.g. emulator clock)\n",
                            (unsigned long)(fsize - need));
     if (!confirm("Overwrite this game's save?")) { fclose(f); return; }
 
@@ -1777,7 +1821,8 @@ static void actionRestoreSave(void)
     }
     u8 *buf = (u8 *)g_unit;
     fseek(f, 0, SEEK_SET);
-    bool ok = fread(buf, 1, need, f) == need;
+    memset(buf, 0xFF, need);
+    bool ok = fread(buf, 1, take, f) == take;
     fclose(f);
     if (ok) ok = sramWritePages(s->page, s->ba, buf);
     out(ok ? "Restored and verified.\n" : "FAILED\n");

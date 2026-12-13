@@ -73,7 +73,7 @@ Files the tool creates (all in `ezf2/` on the SD card):
 | SRAM (32 KB) | ✅ native, no patch needed |
 | Flash 64 KB (`FLASH_V`, `FLASH512_V`) | ✅ the cart emulates the chip |
 | Flash 128 KB (`FLASH1M_V103`, e.g. Pokémon) | ⚠️ patched while writing, like the EZ Client does (checked on Pokémon Emerald; other games with a different version of the save code are refused). Games the EZ Client wrote also work, and *Fix save areas* corrects them |
-| EEPROM | ❌ needs an EEPROM→SRAM patch, not implemented yet |
+| EEPROM (`EEPROM_V120`–`V126`) | ✅ patched while writing, like the EZ Client does: the save moves to 8 KB of SRAM (tested on hardware with *The Minish Cap*, `EEPROM_V124`; other versions are matched like the EZ Client matches them). `EEPROM_V111` is refused. Restore accepts 512-byte (4 Kbit) and 8 KB `.sav` files |
 
 The cart has 512 KB of battery-backed save SRAM. The tool refuses to write a game
 if there isn't enough free save memory left (four Pokémon games use all of it).

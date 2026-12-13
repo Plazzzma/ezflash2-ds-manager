@@ -12,3 +12,6 @@ testrom/code.bin
 *.bin
 *.sav
 log.txt
+
+# Original EZ Client (copyrighted, reference only)
+ezc325/
