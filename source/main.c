@@ -536,7 +536,18 @@ off:
  * and the SRAM size is not known yet, so a save slot could land on an
  * existing game's save.
  */
+typedef struct {
+    u32  off, size;      /* cart offset, bytes (from header B8)            */
+    u8   ba, be;         /* save pages (4KB), chain marker                 */
+    char title[13];
+} Entry;
+
+#define MAX_ENTRIES 64
+static Entry g_ent[MAX_ENTRIES];
+
 static bool writeFile(const char *path, const void *data, size_t len);
+static void loadUnit(u32 unit);
+static bool rewriteUnit(u32 unit, bool backup);
 static int  loadNames(char names[][31 + 1], int max);
 static bool writeNameTable(char names[][31 + 1], int n);
 static int  loadEntries(void);
@@ -986,6 +997,112 @@ static void actionRepairNames(void)
     waitKey();
 }
 
+/* Menu name from a file name: "Game (USA, Europe) [!].gba" -> "Game". */
+static void menuName(const char *file, char *nm)
+{
+    snprintf(nm, EZ_NAME_MAX + 1, "%s", file);
+    char *dot = strrchr(nm, '.');
+    if (dot) *dot = 0;
+    for (char *t = nm; *t; t++)
+        if (t > nm && t[-1] == ' ' && (*t == '(' || *t == '[')) { t[-1] = 0; break; }
+    for (int i = 0; nm[i]; i++) if (nm[i] < 0x20 || nm[i] > 0x7E) nm[i] = '?';
+}
+
+/* The game's bytes as they go on the cart, for file offsets [fileOff,
+ * fileOff + n): file data (0xFF past its end), save patches, hotkey code. */
+static bool fillGame(u8 *buf, FILE *f, u32 fsize, u32 wsize, u32 fileOff, u32 n,
+                     const F1mPatch *p, int np, const u8 *code, u32 at, u32 len)
+{
+    memset(buf, 0xFF, n);
+    if (fileOff < fsize) {
+        u32 m = n < fsize - fileOff ? n : fsize - fileOff;
+        fseek(f, fileOff, SEEK_SET);
+        if (fread(buf, 1, m, f) != m) { out("SD read error.\n"); return false; }
+    }
+    if (fileOff < wsize) {
+        f1mApply(p, np, buf, fileOff, n);
+        overlayApply(buf, fileOff, n, code, at, len);
+    }
+    return true;
+}
+
+/* Rewrite a game already on the cart (cart range [start, end), same size)
+ * in place, e.g. with different cheats. Only erase units whose content
+ * changes are rewritten; other games sharing a unit keep their bytes. Each
+ * unit is backed up to SD before it is erased, and a journal names the unit
+ * being rewritten: if power is lost, the next update of this game takes
+ * that unit's other bytes from the SD backup instead of the damaged flash. */
+#define UPDATE_JOURNAL OUTDIR "/updating.txt"
+
+static bool updateGame(FILE *f, u32 fsize, u32 wsize, u32 start, u32 end, const u8 *hdr,
+                       const F1mPatch *p, int np, const u8 *code, u32 at, u32 len)
+{
+    unsigned long jUnit = 0;
+    FILE *jf = fopen(UPDATE_JOURNAL, "r");
+    if (jf) {
+        if (fscanf(jf, "unit=%lx", &jUnit) != 1) jUnit = 0;
+        fclose(jf);
+    }
+    /* Units in order, but an interrupted one first, so the journal never
+     * names another unit while that one is still damaged. */
+    static u32 order[CART_SIZE / ERASE_UNIT];
+    int nu = 0;
+    u32 first = start & ~(ERASE_UNIT - 1);
+    if (jUnit && (jUnit & (ERASE_UNIT - 1)) == 0 && jUnit >= first && jUnit < end)
+        order[nu++] = (u32)jUnit;
+    else
+        jUnit = 0;
+    for (u32 cu = first; cu < end; cu += ERASE_UNIT)
+        if (cu != jUnit) order[nu++] = cu;
+
+    u8 *ub = (u8 *)g_unit;
+    int changed = 0;
+    bool ok = true;
+    ezWriteEnable(true);
+    for (int k = 0; k < nu && ok; k++) {
+        u32 cu = order[k];
+        printf("\x1b[20;0H unit %07lX: check   ", (unsigned long)cu);
+        loadUnit(cu);
+        if (jUnit && cu == jUnit) {
+            char bpath[64];
+            snprintf(bpath, sizeof bpath, OUTDIR "/unit_%07lX.bin", (unsigned long)cu);
+            FILE *bf = fopen(bpath, "rb");
+            bool got = bf && fread(g_unit, 1, ERASE_UNIT, bf) == ERASE_UNIT;
+            if (bf) fclose(bf);
+            if (!got) { out("\nCan't read %s;\nnothing erased.\n", bpath); ok = false; break; }
+            out("\nUnit %07lX: earlier update was\n interrupted; using SD backup.\n", (unsigned long)cu);
+        }
+        u32 from = cu < start ? start : cu;
+        u32 to = cu + ERASE_UNIT < end ? cu + ERASE_UNIT : end;
+        if (!fillGame(ub + (from - cu), f, fsize, wsize, from - start, to - from,
+                      p, np, code, at, len)) { ok = false; break; }
+        if (start >= cu && start < cu + ERASE_UNIT) memcpy(ub + (start - cu), hdr, 0xC0);
+
+        bool same = true;
+        for (u32 i = 0; i < ERASE_UNIT / 2 && same; i++)
+            if (cartRead16(cu + i * 2) != g_unit[i]) same = false;
+        if (same) continue;
+
+        /* The backup must not overwrite a good one from an interrupted run. */
+        bool backup = !(jUnit && cu == jUnit);
+        if (backup) {
+            FILE *w = fopen(UPDATE_JOURNAL, "w");
+            bool jok = w && fprintf(w, "unit=%07lX\n", (unsigned long)cu) > 0;
+            if (w && fclose(w) != 0) jok = false;
+            if (!jok) { out("\nCouldn't write " UPDATE_JOURNAL ";\nnothing erased.\n"); ok = false; break; }
+        }
+        printf("\x1b[20;0H unit %07lX: rewrite ", (unsigned long)cu);
+        logOnly("  update: rewriting unit %07lX\n", (unsigned long)cu);
+        ok = rewriteUnit(cu, backup);
+        if (ok) { remove(UPDATE_JOURNAL); jUnit = 0; changed++; }
+    }
+    ezWriteEnable(false);
+    ezSetRomPage(PAGE_LOWER);
+    printf("\n");
+    if (ok) out("%d unit%s rewritten.\n", changed, changed == 1 ? "" : "s");
+    return ok;
+}
+
 static void actionAddGame(void)
 {
     consoleClear();
@@ -1027,6 +1144,45 @@ static void actionAddGame(void)
     sanitize(title, 12);
     out("Title '%s', %lu KB\n", title, (unsigned long)(fsize >> 10));
 
+    /* Already on the cart (same menu name and header title)? Then offer to
+     * update that copy in place: e.g. new cheats without a second copy. */
+    char nm[EZ_NAME_MAX + 1];
+    menuName(names[pick], nm);
+    int upd = -1;                        /* chain entry to update */
+    Entry old;
+    u32 oldPage = 0;                     /* its first save page */
+    {
+        static char cn[MAX_ENTRIES][EZ_NAME_MAX + 1];
+        int ne = loadEntries();
+        int nn = loadNames(cn, MAX_ENTRIES);
+        char t[13];
+        memcpy(t, title, sizeof t);
+        for (int i = 11; i >= 0 && t[i] == ' '; i--) t[i] = 0;
+        int copies = 0;
+        for (int i = 0; nn == ne - 1 && i < nn; i++)
+            if (strcmp(cn[i], nm) == 0 && strcmp(g_ent[i + 1].title, t) == 0)
+                if (copies++ == 0) upd = i + 1;
+        if (upd > 0) {
+            old = g_ent[upd];
+            for (int i = 0; i < upd; i++) oldPage += g_ent[i].ba;
+            printf("\nAlready on the cart%s\n (at %07lX).\n"
+                   " A = update that copy (keeps\n     its save and place)\n"
+                   " X = add another copy\n B = cancel\n",
+                   copies > 1 ? ", more than\n once; first copy" : "", (unsigned long)old.off);
+            for (;;) {
+                swiWaitForVBlank();
+                scanKeys();
+                u32 k = keysDown();
+                if (k & KEY_A) break;
+                if (k & KEY_X) { upd = -1; break; }
+                if (k & KEY_B) { fclose(f); return; }
+            }
+            consoleClear();
+            out("\n=== %s game ===\n%s\n", upd > 0 ? "Update" : "Add", names[pick]);
+            if (upd > 0) out("Updating the copy at %07lX\n", (unsigned long)old.off);
+        }
+    }
+
     out("Checking save type...\n");
     int saveVer;
     const char *save = findSaveType(f, &saveVer);
@@ -1046,8 +1202,13 @@ static void actionAddGame(void)
         fclose(f); waitKey(); return;
     }
     if (save) out(" %s%d: %d KB save\n", save, saveVer, ba * 4);
-    u32 usedPages = saveUsedPages();
-    if (usedPages + ba > 128) {
+    if (upd > 0 && ba != old.ba) {
+        out("The copy on the cart has a\n%d KB save area, this needs\n%d KB: can't update in place.\n",
+            old.ba * 4, ba * 4);
+        fclose(f); waitKey(); return;
+    }
+    u32 usedPages = upd > 0 ? oldPage : saveUsedPages();   /* this game's first save page */
+    if (upd < 0 && usedPages + ba > 128) {
         out("Not enough SAVE memory:\n %lu KB free, game needs %d KB.\n"
             "Delete a game that saves\nfirst.\n",
             (unsigned long)(128 - (usedPages > 128 ? 128 : usedPages)) * 4, ba * 4);
@@ -1105,6 +1266,36 @@ static void actionAddGame(void)
                     logOnly("  hook site %06lX r%d\n", (unsigned long)hs.site[i].off, hs.site[i].rn);
             }
         }
+    }
+
+    if (upd > 0) {
+        u32 units = (wsize + 0x7FFF) / 0x8000;
+        if (units * 0x8000 != old.size) {
+            out("New version is %lu KB, the\ncart copy %lu KB: can't update\nin place. Delete the old copy\nand write it again.\n",
+                (unsigned long)(units * 32), (unsigned long)(old.size >> 10));
+            fclose(f); waitKey(); return;
+        }
+        if (!confirmWrite("Update the game on the cart?")) { fclose(f); return; }
+        hdr[0xB5] = 0xC0;
+        hdr[0xB8] = units & 0xFF;
+        hdr[0xB9] = units >> 8;
+        hdr[0xBA] = ba;
+        hdr[0xBB] = 0x00;
+        hdr[0xBC] = 0x03;
+        chk = 0;
+        for (int i = 0xA0; i <= 0xBC; i++) chk -= hdr[i];
+        hdr[0xBD] = (u8)(chk - 0x19);
+        hdr[0xBE] = old.be;        /* keeps its place in the chain */
+        hdr[0xBF] = 0x00;
+        consoleClear();
+        out("\n=== Updating %s ===\n", title);
+        bool ok = updateGame(f, fsize, wsize, old.off, old.off + old.size, hdr,
+                             f1m, nf1m, hookCode, hookAt, hookLen);
+        fclose(f);
+        out(ok ? "\nDONE. The save was kept.\n"
+               : "\nFAILED - see above. Run the\nupdate again; it picks up where\nit stopped.\n");
+        waitKey();
+        return;
     }
 
     u32 lastOff, start;
@@ -1201,20 +1392,8 @@ static void actionAddGame(void)
 
         u32 from = cu < start ? start : cu;               /* new data range */
         u32 to   = cu + ERASE_UNIT;
-        memset(ub + (from - cu), 0xFF, to - from);        /* clear leftovers */
-        u32 fileOff = from - start;
-        if (fileOff < fsize) {
-            u32 n = to - from;
-            if (n > fsize - fileOff) n = fsize - fileOff;
-            fseek(f, fileOff, SEEK_SET);
-            if (fread(ub + (from - cu), 1, n, f) != n) {
-                out("SD read error.\n"); ok = false; break;
-            }
-        }
-        if (fileOff < wsize) {
-            f1mApply(f1m, nf1m, ub + (from - cu), fileOff, to - from);
-            overlayApply(ub + (from - cu), fileOff, to - from, hookCode, hookAt, hookLen);
-        }
+        if (!fillGame(ub + (from - cu), f, fsize, wsize, from - start, to - from,
+                      f1m, nf1m, hookCode, hookAt, hookLen)) { ok = false; break; }
         if (start >= cu && start < cu + ERASE_UNIT)
             memcpy(ub + (start - cu), hdr, 0xC0);
 
@@ -1255,14 +1434,6 @@ static void actionAddGame(void)
     if (ok) {
         /* Menu name (from the file name), written before linking: an extra
          * name is harmless, a linked game without one shows as a blank line. */
-        char nm[EZ_NAME_MAX + 1];
-        snprintf(nm, sizeof nm, "%s", names[pick]);
-        char *dot = strrchr(nm, '.');
-        if (dot) *dot = 0;
-        /* "Game (USA, Europe) [!]" -> "Game" */
-        for (char *t = nm; *t; t++)
-            if (t > nm && t[-1] == ' ' && (*t == '(' || *t == '[')) { t[-1] = 0; break; }
-        for (int i = 0; nm[i]; i++) if (nm[i] < 0x20 || nm[i] > 0x7E) nm[i] = '?';
         ezSetRomPage(PAGE_LOWER);
         if (!repairNames() || !appendName(nm)) {
             out("Name table update failed;\ngame NOT linked into list.\n");
@@ -1394,15 +1565,6 @@ static void actionBatteryCheck(void)
 /* ======================================================================
  * Game management: entries, unit rewrite, save areas, delete
  * ====================================================================== */
-
-typedef struct {
-    u32  off, size;      /* cart offset, bytes (from header B8)            */
-    u8   ba, be;         /* save pages (4KB), chain marker                 */
-    char title[13];
-} Entry;
-
-#define MAX_ENTRIES 64
-static Entry g_ent[MAX_ENTRIES];
 
 /* Load the chain (entry 0 = EZLoader). Returns entry count. */
 static int loadEntries(void)

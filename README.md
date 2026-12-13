@@ -57,7 +57,7 @@ Files the tool creates (all in `ezf2/` on the SD card):
 
 | Item | What it does |
 |---|---|
-| Write a game | Pick a `.gba` from `ezf2/`, check that the cart has enough game **and** save space, write it after the last game, verify every 256 KB, add its menu name, link it into the EZ menu |
+| Write a game | Pick a `.gba` from `ezf2/`, check that the cart has enough game **and** save space, write it after the last game, verify every 256 KB, add its menu name, link it into the EZ menu. If the game is already on the cart, it offers to **update that copy in place** instead (e.g. to change cheats): only the changed 256 KB blocks are rewritten, and the save and menu position are kept |
 | Delete a game | Backs up the game's save, moves later games down, updates the menu names, moves later saves down |
 | Cart contents | Games, their sizes and save sizes, free game space and free save space |
 | Back up all saves | Every game's save → `ezf2/saves/<menu name>.sav` |
@@ -101,6 +101,8 @@ Each `ON=` line lists `address,byte,byte,...` groups separated by `;`
 (addresses in EWRAM `2000000`-`203FFFF` or IWRAM `3000000`-`3007EFF`). The
 bytes are written to RAM continuously while cheats are on. Action Replay /
 GameShark codes have to be converted to this raw form first.
+To change the cheats later, write the same game again and choose **update
+that copy**.
 
 The hotkeys work by hooking the places where the game reads the buttons, the
 same way the EZ Client does (see [docs/HARDWARE.md](docs/HARDWARE.md)). Games
