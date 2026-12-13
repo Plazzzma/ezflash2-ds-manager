@@ -18,6 +18,7 @@
 
 #include "flash1m.h"
 #include "eeprom.h"
+#include "hook.h"
 
 /* ---- Slot-2 (GBA cart) access --------------------------------------- */
 
@@ -677,6 +678,79 @@ static int buildFlash1mPatches(FILE *f, u8 page, F1mPatch *p)
     return 0;
 }
 
+/* Find the keypad reads the in-game hotkeys can hook (see hook.c). */
+static void scanHookSites(FILE *f, u32 fsize, HookScan *hs)
+{
+    u8 *buf = (u8 *)g_unit;
+    memset(hs, 0, sizeof *hs);
+    for (u32 pos = 0;; pos += sizeof g_unit - 2 * HOOK_OVERLAP) {
+        fseek(f, pos, SEEK_SET);
+        size_t got = fread(buf, 1, sizeof g_unit, f);
+        hookScanChunk(hs, buf, (u32)got, pos, fsize);
+        if (pos + got >= fsize || got < sizeof g_unit) break;
+    }
+}
+
+/* Load ezf2/<game>.cht next to the .gba, if there is one. */
+static bool loadCheats(const char *gbaName, HookCheats *hc)
+{
+    char path[112];
+    snprintf(path, sizeof path, GAMES_DIR "/%s", gbaName);
+    char *dot = strrchr(path, '.');
+    if (!dot) return false;
+    strcpy(dot, ".cht");
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    static char text[65536];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    hookParseCht(hc, text);
+    return true;
+}
+
+/* Pick cheats: returns false if cancelled (then none are used). */
+static bool pickCheats(HookCheats *hc)
+{
+    int sel = 0, top = 0;
+    const int ROWS = 17;
+    for (;;) {
+        if (sel < top) top = sel;
+        if (sel >= top + ROWS) top = sel - ROWS + 1;
+        consoleClear();
+        int on = 0;
+        for (int i = 0; i < hc->n; i++) on += hc->c[i].on;
+        printf("Cheats (%d of %d on)\n\n", on, hc->n);
+        for (int i = top; i < hc->n && i < top + ROWS; i++)
+            printf("%c[%c] %.27s\n", i == sel ? '>' : ' ', hc->c[i].on ? 'X' : ' ', hc->c[i].name);
+        printf("\x1b[20;0HA = on/off, START = done\nB = no cheats\n");
+        for (;;) {
+            swiWaitForVBlank();
+            scanKeys();
+            u32 k = keysDown();
+            if (k & KEY_UP)    { sel = (sel + hc->n - 1) % hc->n; break; }
+            if (k & KEY_DOWN)  { sel = (sel + 1) % hc->n; break; }
+            if (k & KEY_LEFT)  { sel = sel > ROWS ? sel - ROWS : 0; break; }
+            if (k & KEY_RIGHT) { sel = sel + ROWS < hc->n ? sel + ROWS : hc->n - 1; break; }
+            if (k & KEY_A)     { hc->c[sel].on = !hc->c[sel].on; break; }
+            if (k & KEY_START) return true;
+            if (k & KEY_B) {
+                for (int i = 0; i < hc->n; i++) hc->c[i].on = false;
+                return false;
+            }
+        }
+    }
+}
+
+/* Copy the part of code (at file offset at, len bytes) that falls in
+ * buf = file bytes [bufOff, bufOff + n). */
+static void overlayApply(u8 *buf, u32 bufOff, u32 n, const u8 *code, u32 at, u32 len)
+{
+    u32 a = at > bufOff ? at : bufOff;
+    u32 b = at + len < bufOff + n ? at + len : bufOff + n;
+    if (a < b) memcpy(buf + (a - bufOff), code + (a - at), b - a);
+}
+
 /* Find the last chain entry. Returns false if the chain looks broken. */
 static bool findChainEnd(u32 *lastOff, u32 *freeOff)
 {
@@ -979,7 +1053,7 @@ static void actionAddGame(void)
             (unsigned long)(128 - (usedPages > 128 ? 128 : usedPages)) * 4, ba * 4);
         fclose(f); waitKey(); return;
     }
-    static F1mPatch f1m[2 * EEP_MAX + EEP_MAX];   /* >= F1M_MAX */
+    static F1mPatch f1m[2 * EEP_MAX + EEP_MAX + 2 * HOOK_MAX_SITES];   /* >= F1M_MAX */
     int nf1m = 0;
     if (ba == 32) {
         nf1m = buildFlash1mPatches(f, (u8)usedPages, f1m);
@@ -989,11 +1063,55 @@ static void actionAddGame(void)
         if (!nf1m) { fclose(f); waitKey(); return; }
     }
 
+    /* In-game hotkeys (optional). */
+    static HookScan hs;
+    static HookCheats hc;
+    static u8 hookCode[0x400 + HOOK_CHEAT_BYTES + HOOK_MAX_SITES * 0x24];
+    u32 wsize = fsize, hookAt = 0, hookLen = 0;
+    out("Looking for keypad reads...\n");
+    scanHookSites(f, fsize, &hs);
+    out(" %d hookable, %d not\n", hs.n, hs.skipped);
+    if (hs.n) {
+        bool haveCht = loadCheats(names[pick], &hc);
+        if (!haveCht) memset(&hc, 0, sizeof hc);
+        if (haveCht) out(" %s: %d cheats%s\n", "cheat file", hc.n,
+                         hc.badLines ? " (some lines skipped)" : "");
+        printf("\nIn-game hotkeys:\n R+A+B+SELECT+START: EZ menu\n");
+        if (hc.n) printf(" L+R+START / L+R+SELECT:\n   cheats on / off\n");
+        if (confirm("Add the hotkeys?")) {
+            if (hc.n) {
+                pickCheats(&hc);
+                consoleClear();
+                out("\n=== Add game ===\n%s\n", names[pick]);
+            }
+            hookLen = hookSize(&hs, &hc);
+            u32 tl = fsize < 0x10000 ? fsize : 0x10000;
+            u8 *tail = (u8 *)g_unit;
+            fseek(f, fsize - tl, SEEK_SET);
+            if (fread(tail, 1, tl, f) != tl) tl = 0;
+            hookAt = hookPlace(tail, tl, fsize, hookLen, &wsize);
+            int np = hookAt ? hookBuild(&hs, &hc, true, hookAt, hookCode,
+                                        f1m + nf1m, (int)(sizeof f1m / sizeof f1m[0]) - nf1m) : 0;
+            if (!np) {
+                out("Hotkeys don't fit; game\nwritten without them.\n");
+                hookLen = 0; wsize = fsize;
+            } else {
+                int on = 0;
+                for (int i = 0; i < hc.n; i++) on += hc.c[i].on;
+                nf1m += np;
+                out(" hotkeys: %d hooks, %d cheats,\n code @%06lX%s\n", hs.n, on,
+                    (unsigned long)hookAt, wsize > fsize ? " (appended)" : "");
+                for (int i = 0; i < hs.n; i++)
+                    logOnly("  hook site %06lX r%d\n", (unsigned long)hs.site[i].off, hs.site[i].rn);
+            }
+        }
+    }
+
     u32 lastOff, start;
     if (!findChainEnd(&lastOff, &start)) {
         out("Couldn't read the game list.\n"); fclose(f); waitKey(); return;
     }
-    u32 units = (fsize + 0x7FFF) / 0x8000;
+    u32 units = (wsize + 0x7FFF) / 0x8000;
     u32 end = start + units * 0x8000;
     out("Write to cart %07lX-%07lX\n", (unsigned long)start, (unsigned long)end);
     if (end > CART_SIZE) {
@@ -1092,7 +1210,10 @@ static void actionAddGame(void)
             if (fread(ub + (from - cu), 1, n, f) != n) {
                 out("SD read error.\n"); ok = false; break;
             }
-            f1mApply(f1m, nf1m, ub + (from - cu), fileOff, n);
+        }
+        if (fileOff < wsize) {
+            f1mApply(f1m, nf1m, ub + (from - cu), fileOff, to - from);
+            overlayApply(ub + (from - cu), fileOff, to - from, hookCode, hookAt, hookLen);
         }
         if (start >= cu && start < cu + ERASE_UNIT)
             memcpy(ub + (start - cu), hdr, 0xC0);

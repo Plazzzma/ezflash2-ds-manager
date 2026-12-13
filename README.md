@@ -78,6 +78,36 @@ Files the tool creates (all in `ezf2/` on the SD card):
 The cart has 512 KB of battery-backed save SRAM. The tool refuses to write a game
 if there isn't enough free save memory left (four Pokémon games use all of it).
 
+## In-game hotkeys and cheats
+
+When writing a game, the tool can add hotkeys to it (it asks):
+
+| Keys | Effect |
+|---|---|
+| R + A + B + SELECT + START | Back to the EZ-Flash menu |
+| L + R + START | Cheats on (the default) |
+| L + R + SELECT | Cheats off |
+
+For cheats, put a `.cht` file with the same name as the game next to it
+(`ezf2/Game.gba` + `ezf2/Game.cht`); the tool then lets you pick which cheats
+to include. The format is the one the EZ Client and EmuCheat use:
+
+```
+[Infinite Health]
+ON=2011CA4,63;200A7C5,63
+```
+
+Each `ON=` line lists `address,byte,byte,...` groups separated by `;`
+(addresses in EWRAM `2000000`-`203FFFF` or IWRAM `3000000`-`3007EFF`). The
+bytes are written to RAM continuously while cheats are on. Action Replay /
+GameShark codes have to be converted to this raw form first.
+
+The hotkeys work by hooking the places where the game reads the buttons, the
+same way the EZ Client does (see [docs/HARDWARE.md](docs/HARDWARE.md)). Games
+that read the buttons in an unusual way can't be hooked; the tool says so.
+Tested on hardware with the hotkey test ROM and Mario Kart: Super Circuit
+(8 hooks, cheat toggling and return to the menu).
+
 ## Building
 
 1. Install [devkitPro](https://github.com/devkitPro/installer/releases) with
@@ -95,6 +125,10 @@ DS ROM, for old flashcart menus that choke on DSi-enhanced files.
 it re-checks every word: **green screen = all data correct**, red = mismatch.
 Useful for testing writes without risking a real game. Build it with
 `testrom\build_testrom.ps1`.
+
+`testrom\build_hooktest.ps1` builds `hooktest.gba` and `hooktest.cht`, a tiny
+ROM for testing the hotkeys: red screen, green when its test cheat is on,
+white while A is held.
 
 ## Credits
 

@@ -122,6 +122,31 @@ no erase).
 - A game's save is its `BA` pages starting at its page, which is exactly the
   standard `.sav` layout.
 
+## In-game hotkeys (EZ Client "Soft Reset" / "GoldenFinger")
+
+Found by reading the EZ Client 3.25 program (not run). When writing a game
+with these options, the EZ Client:
+
+- hooks every `ldr rN, =0x04000130` (KEYINPUT) in the game listed in its
+  encrypted per-game database `Sysbin/ez_flash.bin`; for the games checked,
+  that list is exactly every such Thumb instruction in the ROM;
+- replaces the literal with the address of a copy of its hook and the next
+  instruction with `bx rN`; the hook redoes both and returns through a spare
+  register named in the database;
+- puts the hook copies and the cheat list in the last 32 KB of the ROM.
+
+Its hook: R+A+B+SELECT+START = unlock, `09880000 = 0`, lock, SoftReset (back
+to the EZ menu); A+B+SELECT+START = restart the game; L+R+START / L+R+SELECT
+= cheats on / off (state in `03007FFA`); cheats are address / value / size /
+repeat entries, written every 15th call.
+
+This tool does the same with its own code (`source/hook.c`, `gbahook.s`). It
+finds the hook sites itself (`ldr rN, =KEYINPUT` directly followed by
+`ldrh rX, [rN]`, the literal used by nothing else, no branch to the `ldrh`),
+returns through the stack instead of a spare register, keeps the CPU flags,
+keeps its state at `03007FF4`, and puts its code in the ROM's end padding or
+after its end.
+
 ## Clock (RTC)
 
 A Seiko S-3511 on the GPIO port, as on Pokémon carts, used the same way by the
