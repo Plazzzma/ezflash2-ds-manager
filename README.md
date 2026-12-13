@@ -99,8 +99,36 @@ ON=2011CA4,63;200A7C5,63
 
 Each `ON=` line lists `address,byte,byte,...` groups separated by `;`
 (addresses in EWRAM `2000000`-`203FFFF` or IWRAM `3000000`-`3007EFF`). The
-bytes are written to RAM continuously while cheats are on. Action Replay /
-GameShark codes have to be converted to this raw form first.
+bytes are written to RAM continuously while cheats are on.
+
+Codes for cheat devices can be pasted in as printed (one or several per line)
+under a `[Name]` heading; the tool converts them:
+
+```
+[Max coins (CodeBreaker)]
+33003D10 0063
+
+[99 coins (GameShark)]
+8C1A761B 31E2378B
+```
+
+- **CodeBreaker** (`XXXXXXXX YYYY`, unencrypted): 8- and 16-bit writes, 16-bit
+  OR / AND, and "if equal / not equal" conditions (types 2, 3, 6, 7, 8, A).
+- **GameShark / Action Replay v1-v2** and **Action Replay v3 / GameShark SP**
+  (`XXXXXXXX YYYYYYYY`, encrypted): 8-, 16- and 32-bit writes and conditions
+  that guard the next code(s) (GameShark D / E; Action Replay v3's =, !=, <, >
+  and AND tests). The two formats look alike; the tool decodes each cheat with
+  both devices' keys and uses the one that gives valid codes.
+- **Action Replay v3 ROM patches** are applied to the game when it's written.
+  They're marked `(ROM)` in the cheat list and stay on: L+R+SELECT doesn't
+  turn them off (update the game without the cheat to remove it).
+
+Conditions are how "press a button" cheats work: e.g. `74000130 03FE` then
+`33003C56 00FF` (CodeBreaker) writes only while A alone is held. Master
+codes are skipped automatically. A cheat with a code type that isn't
+supported (the cheat device's own button, pointers, adds, multi-line blocks,
+encrypted CodeBreaker codes after a `9xxxxxxx` line) is left out whole, and
+the tool says how many were left out.
 To change the cheats later, write the same game again and choose **update
 that copy**.
 

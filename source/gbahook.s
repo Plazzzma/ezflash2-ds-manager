@@ -11,14 +11,20 @@
 @   R+A+B+Select+Start  -> back to the EZ menu (if enabled in gbahook_flags)
 @   L+R+Start           -> cheats on   (the default)
 @   L+R+Select          -> cheats off
-@   while cheats are on, writes the cheat list on every call.
+@   while cheats are on, runs the cheat list on every call.
 @ It keeps the CPU flags, so the game's code around the hook is unaffected.
 @
 @ State word at 0x03007FF4 (reserved in the BIOS area; SoftReset clears it):
 @   high half = 0xC4EA when valid, bit 0 = cheats off.
 @
-@ Cheat list at gbahook_cheats: { u32 addr; u32 len; u8 bytes[len]; pad to 4 }
-@ repeated, ended by addr = 0.
+@ Cheat list at gbahook_cheats, ended by addr = 0. Each entry:
+@   u32 addr
+@   u32 ctrl: op << 24 | width << 16 | n   (width 0/1/2 = 1/2/4 bytes)
+@   op 0:     write n bytes:  u8 bytes[n], padded to 4
+@   op 1, 2:  OR / AND the value at addr with u32 operand
+@   op 0x10+: if (value at addr <cond> u32 operand) is false, skip the next
+@             n entries. cond: 0 ==, 1 !=, 2 < signed, 3 > signed,
+@             4 < unsigned, 5 > unsigned, 6 (value & operand) != 0
 
     .arch   armv4t
     .section .rodata.gbahook, "a"
@@ -69,17 +75,94 @@ gbahook_core:
     bne     done
 
     adr     r0, gbahook_cheats
-2:  ldr     r1, [r0], #4            @ address, 0 = end
+next:
+    ldr     r1, [r0], #4            @ address, 0 = end
     cmp     r1, #0
     beq     done
-    ldr     r2, [r0], #4            @ length (>= 1)
+    ldr     r2, [r0], #4            @ ctrl
+    movs    r3, r2, lsr #24         @ op
+    bne     value_op
+    mov     r2, r2, lsl #16         @ write n bytes (n >= 1)
+    mov     r2, r2, lsr #16
 3:  ldrb    r3, [r0], #1
     strb    r3, [r1], #1
     subs    r2, r2, #1
     bne     3b
     add     r0, r0, #3
     bic     r0, r0, #3
-    b       2b
+    b       next
+
+value_op:
+    ldr     r4, [r0], #4            @ operand
+    tst     r2, #0x20000            @ r5 = value at addr, by width
+    ldrne   r5, [r1]
+    bne     4f
+    tst     r2, #0x10000
+    ldrneh  r5, [r1]
+    ldreqb  r5, [r1]
+4:  cmp     r3, #0x10
+    bhs     cond
+    cmp     r3, #1                  @ 1 = OR, 2 = AND
+    orreq   r5, r5, r4
+    andne   r5, r5, r4
+    tst     r2, #0x20000
+    strne   r5, [r1]
+    bne     next
+    tst     r2, #0x10000
+    strneh  r5, [r1]
+    streqb  r5, [r1]
+    b       next
+
+cond:                               @ shift so the width's sign bit is bit 31
+    tst     r2, #0x20000
+    movne   r6, #0
+    bne     5f
+    tst     r2, #0x10000
+    movne   r6, #16
+    moveq   r6, #24
+5:  mov     r5, r5, lsl r6
+    mov     r4, r4, lsl r6
+    sub     r3, r3, #0x10
+    cmp     r3, #6
+    beq     c_and
+    bhi     skip                    @ unknown condition: treat as false
+    cmp     r5, r4
+    add     pc, pc, r3, lsl #3      @ two instructions per condition
+    nop
+    beq     next                    @ 0 ==
+    b       skip
+    bne     next                    @ 1 !=
+    b       skip
+    blt     next                    @ 2 <  signed
+    b       skip
+    bgt     next                    @ 3 >  signed
+    b       skip
+    blo     next                    @ 4 <  unsigned
+    b       skip
+    bhi     next                    @ 5 >  unsigned
+    b       skip
+c_and:
+    tst     r5, r4                  @ 6 any bit set
+    bne     next
+skip:                               @ false: skip the next n entries
+    mov     r2, r2, lsl #16
+    movs    r2, r2, lsr #16
+    beq     next
+6:  ldr     r1, [r0], #4
+    cmp     r1, #0
+    beq     done
+    ldr     r3, [r0], #4
+    movs    r1, r3, lsr #24
+    addne   r0, r0, #4              @ value op: its operand
+    bne     7f
+    mov     r3, r3, lsl #16         @ write: its bytes
+    mov     r3, r3, lsr #16
+    add     r0, r0, r3
+    add     r0, r0, #3
+    bic     r0, r0, #3
+7:  subs    r2, r2, #1
+    bne     6b
+    b       next
 
 done:
     ldmfd   sp!, {r3, lr}

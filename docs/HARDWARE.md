@@ -56,6 +56,8 @@ slot: calico keeps the GBA address space blocked by the MPU until then.
     No block unlock is needed.
   - Word program: `40`, data → poll `0x0080`.
   - Buffered program: `41`, 128 data words, `0E`, `D0` → poll → `FF`.
+    ezf2tool uses this for whole 256 KB units, starting one 256-byte chunk on
+    each of the four chips before polling, so the chips program in parallel.
 
 ## Game list ("chain")
 

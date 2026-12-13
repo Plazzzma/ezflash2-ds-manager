@@ -10,6 +10,7 @@
 #include <nds.h>
 #include <fat.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -419,6 +420,93 @@ static bool flashProgramWords(u32 off, const u16 *src, u32 words)
     return ok;
 }
 
+/* ---- Programming a whole 256KB erase unit ----------------------------
+ * Word programming (40, data, poll) works on every chip type. For the chip
+ * type these carts have (loader header BB = 0, BF bits 0-2 = 2) the
+ * EZLoader instead programs 256-byte chunks: 41 to the chunk, its 128 data
+ * words, 0E, D0, poll for 0x80, FF. A chunk lies inside one chip's 8KB
+ * stripe, so a chunk is started on all four chips before polling any:
+ * the chips program in parallel. If that ever fails, the unit is erased
+ * again and written word by word, and word mode is used from then on. */
+#define BUF_BYTES 256u
+
+static int g_bufMode = -1;                /* -1 unknown, 0 word, 1 buffered */
+
+static bool bufferedOK(void)
+{
+    if (g_bufMode < 0) {
+        u16 page = g_curPage;
+        u8 bb = cartByte(0xBB), bf = cartByte(0xBF);
+        if (page != 0xFFFF && page != g_curPage) ezSetRomPage(page);
+        g_bufMode = (bb == 0 && (bf & 7) == 2) ? 1 : 0;
+        logOnly("loader chip type %02X/%02X: %s programming\n", bb, bf,
+                g_bufMode ? "buffered" : "word");
+    }
+    return g_bufMode == 1;
+}
+
+/* w = window offset of an erased unit, d = its 256KB of data. */
+static bool programUnitWords(u32 w, const u16 *d)
+{
+    bool ok = true;
+    for (u32 i = 0; i < ERASE_UNIT / 2 && ok; i++) {
+        if (d[i] == 0xFFFF) continue;              /* erased already */
+        u32 a = w + i * 2;
+        ROM16(a) = 0x0040;
+        ROM16(a) = d[i];
+        if (!flashCheckDone(a, "Program")) ok = false;
+    }
+    for (u32 g = 0; g < ERASE_UNIT; g += 4 * STRIPE) flashReadArrayAll(w + g);
+    return ok;
+}
+
+static bool programUnitBuffered(u32 w, const u16 *d)
+{
+    bool ok = true;
+    for (u32 row = 0; row < ERASE_UNIT && ok; row += NCHIPS * STRIPE)
+        for (u32 q = 0; q < STRIPE && ok; q += BUF_BYTES) {
+            bool busy[NCHIPS];
+            for (int c = 0; c < NCHIPS; c++) {
+                u32 o = row + c * STRIPE + q;      /* offset in the unit */
+                const u16 *src = d + o / 2;
+                busy[c] = false;
+                for (u32 k = 0; k < BUF_BYTES / 2; k++)
+                    if (src[k] != 0xFFFF) { busy[c] = true; break; }
+                if (!busy[c]) continue;            /* blank chunk */
+                ROM16(w + o) = 0x0041;
+                for (u32 k = 0; k < BUF_BYTES / 2; k++) ROM16(w + o + k * 2) = src[k];
+                ROM16(w + o) = 0x000E;
+                ROM16(w + o) = 0x00D0;
+            }
+            for (int c = 0; c < NCHIPS; c++) {     /* wait for every chip started */
+                if (!busy[c]) continue;
+                u32 a = w + row + c * STRIPE + q;
+                if (!flashCheckDone(a, "Buffered program")) ok = false;
+                ROM16(a) = 0x00FF;
+            }
+        }
+    for (u32 g = 0; g < ERASE_UNIT; g += 4 * STRIPE) flashReadArrayAll(w + g);
+    if (!ok) return false;
+    for (u32 i = 0; i < ERASE_UNIT / 2; i++)
+        if (ROM16(w + i * 2) != d[i]) {
+            out("Buffered write: wrong data\n @window %07lX\n", (unsigned long)(w + i * 2));
+            return false;
+        }
+    return true;
+}
+
+/* Program an erased unit (window offset w). Write-enable on. */
+static bool programUnit(u32 w, const u16 *d)
+{
+    if (bufferedOK()) {
+        if (programUnitBuffered(w, d)) return true;
+        out("Buffered write failed; redoing\nthis unit word by word.\n");
+        g_bufMode = 0;
+        if (!flashEraseUnit(w)) return false;
+    }
+    return programUnitWords(w, d);
+}
+
 /* Test-pattern word for window offset o inside the test block. */
 static u16 testPattern(u32 o)
 {
@@ -733,8 +821,10 @@ static bool pickCheats(HookCheats *hc)
         for (int i = 0; i < hc->n; i++) on += hc->c[i].on;
         printf("Cheats (%d of %d on)\n\n", on, hc->n);
         for (int i = top; i < hc->n && i < top + ROWS; i++)
-            printf("%c[%c] %.27s\n", i == sel ? '>' : ' ', hc->c[i].on ? 'X' : ' ', hc->c[i].name);
-        printf("\x1b[20;0HA = on/off, START = done\nB = no cheats\n");
+            printf(hc->c[i].nrom ? "%c[%c] %.21s (ROM)\n" : "%c[%c] %.27s\n",
+                   i == sel ? '>' : ' ', hc->c[i].on ? 'X' : ' ', hc->c[i].name);
+        printf("\x1b[19;0H(ROM) = patches the game: always\n on, not turned off by L+R+SEL\n"
+               "A = on/off, START = done\nB = no cheats\n");
         for (;;) {
             swiWaitForVBlank();
             scanKeys();
@@ -1214,7 +1304,7 @@ static void actionAddGame(void)
             (unsigned long)(128 - (usedPages > 128 ? 128 : usedPages)) * 4, ba * 4);
         fclose(f); waitKey(); return;
     }
-    static F1mPatch f1m[2 * EEP_MAX + EEP_MAX + 2 * HOOK_MAX_SITES];   /* >= F1M_MAX */
+    static F1mPatch f1m[2 * EEP_MAX + EEP_MAX + 2 * HOOK_MAX_SITES + HOOK_MAX_ROM];   /* >= F1M_MAX */
     int nf1m = 0;
     if (ba == 32) {
         nf1m = buildFlash1mPatches(f, (u8)usedPages, f1m);
@@ -1235,8 +1325,11 @@ static void actionAddGame(void)
     if (hs.n) {
         bool haveCht = loadCheats(names[pick], &hc);
         if (!haveCht) memset(&hc, 0, sizeof hc);
-        if (haveCht) out(" %s: %d cheats%s\n", "cheat file", hc.n,
+        if (haveCht) out(" cheat file: %d cheats%s\n", hc.n,
                          hc.badLines ? " (some lines skipped)" : "");
+        if (haveCht && hc.unsupported)
+            out(" %d cheat%s left out: code\n type not supported\n", hc.unsupported,
+                hc.unsupported == 1 ? "" : "s");
         printf("\nIn-game hotkeys:\n R+A+B+SELECT+START: EZ menu\n");
         if (hc.n) printf(" L+R+START / L+R+SELECT:\n   cheats on / off\n");
         if (confirm("Add the hotkeys?")) {
@@ -1260,6 +1353,13 @@ static void actionAddGame(void)
                 int on = 0;
                 for (int i = 0; i < hc.n; i++) on += hc.c[i].on;
                 nf1m += np;
+                int nr = hookRomPatches(&hc, fsize, f1m + nf1m, (int)(sizeof f1m / sizeof f1m[0]) - nf1m);
+                if (nr < 0) {
+                    out("A cheat's ROM patch is outside\nthe game; ROM patches skipped.\n");
+                    nr = 0;
+                }
+                nf1m += nr;
+                if (nr) out(" %d ROM patch%s from cheats\n", nr, nr == 1 ? "" : "es");
                 out(" hotkeys: %d hooks, %d cheats,\n code @%06lX%s\n", hs.n, on,
                     (unsigned long)hookAt, wsize > fsize ? " (appended)" : "");
                 for (int i = 0; i < hs.n; i++)
@@ -1326,6 +1426,7 @@ static void actionAddGame(void)
 
     consoleClear();
     out("\n=== Writing %s ===\n", title);
+    time_t t0 = time(NULL);
 
     /* Cart offsets. Erase units are 256KB-aligned, so each lies wholly in
      * one 32MB half; a game may run across the boundary (the EZLoader
@@ -1409,15 +1510,7 @@ static void actionAddGame(void)
         printf("\x1b[20;0H unit %07lX: erase   ", (unsigned long)cu);
         if (!flashEraseUnit(unit)) { ok = false; break; }
         printf("\x1b[20;0H unit %07lX: program ", (unsigned long)cu);
-        for (u32 i = 0; i < ERASE_UNIT / 2; i++) {
-            if (g_unit[i] == 0xFFFF) continue;      /* erased already */
-            u32 a = unit + i * 2;
-            ROM16(a) = 0x0040;
-            ROM16(a) = g_unit[i];
-            if (!flashCheckDone(a, "Program")) { ok = false; break; }
-        }
-        for (u32 g = 0; g < ERASE_UNIT; g += 4 * STRIPE) flashReadArrayAll(unit + g);
-        if (!ok) break;
+        if (!programUnit(unit, g_unit)) { ok = false; break; }
         printf("\x1b[20;0H unit %07lX: verify  ", (unsigned long)cu);
         for (u32 i = 0; i < ERASE_UNIT / 2; i++) {
             if (ROM16(unit + i * 2) != g_unit[i]) {
@@ -1475,6 +1568,8 @@ static void actionAddGame(void)
             (unsigned long)usedPages, (unsigned long)(usedPages + ba - 1));
         sramFillPages((int)usedPages, ba, 0xFF);
     }
+    if (ok) out("Took %ld s (%s writes).\n", (long)(time(NULL) - t0),
+                g_bufMode == 1 ? "buffered" : "word");
     out(ok ? "\nDONE. Run 'Game list' to check,\nthen try it from the EZ menu.\n"
            : "\nFAILED - see above. Back up the\nupper half before retrying.\n");
     waitKey();
@@ -1672,16 +1767,7 @@ static bool rewriteUnit(u32 unit, bool backup)
     }
 
     if (!flashEraseUnit(w)) return false;
-    bool ok = true;
-    for (u32 i = 0; i < ERASE_UNIT / 2; i++) {
-        if (g_unit[i] == 0xFFFF) continue;
-        u32 a = w + i * 2;
-        ROM16(a) = 0x0040;
-        ROM16(a) = g_unit[i];
-        if (!flashCheckDone(a, "Program")) { ok = false; break; }
-    }
-    for (u32 g = 0; g < ERASE_UNIT; g += 4 * STRIPE) flashReadArrayAll(w + g);
-    if (!ok) return false;
+    if (!programUnit(w, g_unit)) return false;
     for (u32 i = 0; i < ERASE_UNIT / 2; i++)
         if (ROM16(w + i * 2) != g_unit[i]) {
             out("VERIFY FAILED @cart %07lX\n", (unsigned long)(unit + i * 2));
